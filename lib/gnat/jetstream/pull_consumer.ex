@@ -71,13 +71,89 @@ defmodule Gnat.Jetstream.PullConsumer do
     that the server will clean it up. The `stream_name` field must also be set.
 
   You can also pass the optional ones:
-  * `:connection_retry_timeout` - a duration in milliseconds after which the PullConsumer which
-    failed to establish NATS connection retries, defaults to `1000`
+
+  > #### Time-unit gotcha {: .warning}
+  >
+  > Server-side JetStream options (`:request_expires`, `:idle_heartbeat`) take
+  > **nanoseconds** because that's what the JetStream wire protocol uses.
+  > Client-side options (`:connection_retry_timeout`, `:heartbeat_check_interval`)
+  > take **milliseconds**. The unit is called out per option below — double-check
+  > before tuning.
+
+  * `:connection_retry_timeout` - a duration in **milliseconds** after which the PullConsumer
+    which failed to establish NATS connection retries, defaults to `1000`
   * `:connection_retries` - a number of attempts the PullConsumer will make to establish the NATS
     connection. When this value is exceeded, the pull consumer stops with the `:timeout` reason,
     defaults to `10`
   * `:inbox_prefix` - allows the default `_INBOX.` prefix to be customized. Should end with a dot.
   * `:domain` - use a JetStream domain, this is mostly used on leaf nodes.
+  * `:batch_size` - when set to a value greater than 1, enables batch mode. Messages are
+    buffered until the batch is full or the pull request ends, then passed individually
+    to `c:handle_message/2` in delivery order. Supports `ack_policy: :explicit` (recommended)
+    and `:all` on the underlying consumer. With `:explicit`, each handler result applies
+    only to that message: `:ack`
+    acknowledges it, `:nack` requests redelivery, `:term` stops redelivery, and `:noreply`
+    leaves it unacknowledged. With `:all`, the last message is acknowledged after every
+    callback in the batch returns `{:ack, state}`. Any other return value raises an
+    `ArgumentError` and stops the worker without acknowledging the batch or processing
+    its remaining messages. Successfully processed messages in that batch may be redelivered.
+
+    `:all` requires a single reader that finishes processing each message before returning
+    `:ack`. A cumulative acknowledgement also acknowledges earlier deliveries to other
+    workers sharing the same server consumer, even if they haven't finished processing.
+    An ephemeral consumer doesn't enforce exclusive access. Use `:explicit` for shared
+    consumers or per-message outcomes.
+
+    Before reconnecting, buffered messages and deliveries already in the process
+    mailbox are passed to the handler in order, with best-effort acknowledgements
+    on the original connection.
+    Defaults to `1` (single-message mode).
+  * `:request_expires` - duration in **nanoseconds** that a long-poll pull request will linger on
+    the server before the server replies with a `408` terminator and the consumer issues a
+    fresh pull. Defaults to `5_000_000_000` (5 seconds).
+  * `:idle_heartbeat` - duration in **nanoseconds** at which the server is asked to emit
+    `100`-status idle heartbeat messages while a long-poll pull request is outstanding
+    but no real messages are available. The PullConsumer also runs a local watchdog: if
+    no traffic at all (data, status, or heartbeat) is observed within `2 * idle_heartbeat`
+    the consumer assumes the pull request was lost (e.g. dropped during a JetStream
+    leadership change without killing the TCP connection) and renews its pull
+    subscription. Callback execution time doesn't count toward this interval.
+    Must be at most `:request_expires / 2` — the server rejects pull requests that
+    violate this. Defaults to half of `:request_expires` (2.5 seconds with default
+    settings, watchdog fires at 5s).
+  * `:heartbeat_check_interval` - cadence in **milliseconds** at which the local watchdog
+    checks for missed heartbeats. Independent of (and finer-grained than) the
+    missed-heartbeat threshold itself. Defaults to `1_000` (1 second).
+
+  ## Recovery
+
+  Recovery reuses the server-side consumer while it exists, including ephemeral
+  consumers. A consumer supplied through `:consumer` is recreated only when the
+  server reports that it no longer exists. Its configured delivery policy applies
+  on recreation; for example, `:new` starts with messages published after recreation.
+  A consumer supplied through `:consumer_name` must be recreated by its owner.
+
+  A missed heartbeat renews the pull subscription on the existing Gnat connection.
+  If the connection process exits, the pull consumer waits for the configured
+  connection name to resolve to its replacement. Recovery processes deliveries
+  already received by this process before subscribing again. Subscription setup and
+  retirement wait for a reply or connection exit without abandoning pending operations.
+  Failed acknowledgement sends don't discard callback state or skip the remaining
+  received messages; recovery skips further acknowledgement sends for those
+  messages after the first failure.
+  Server redelivery still depends on the acknowledgement and delivery-limit settings;
+  a completed callback may run again if its acknowledgement couldn't reach the server.
+  Callback exceptions and exits propagate to supervision.
+
+  ## Telemetry
+
+  The PullConsumer emits the following telemetry events:
+
+  * `[:gnat, :jetstream, :pull_consumer, :heartbeat_expired]` — emitted when the local
+    heartbeat watchdog observes that no inbound message has arrived within
+    `2 * idle_heartbeat` and the consumer is about to force a reconnect. Measurements:
+    `%{gap_ms, threshold_ms}`. Metadata: `%{module, stream_name, consumer_name,
+    connection_name}`.
 
   ## Dynamic Connection Options
 
@@ -225,7 +301,15 @@ defmodule Gnat.Jetstream.PullConsumer do
 
   `init_arg` is the argument term (second argument) passed to `start_link/3`.
 
-  See `c:Connection.init/1` for more details.
+  Returning `{:ok, state, connection_options}` makes `start_link/3` return `{:ok, pid}`.
+  The consumer then connects to NATS in the background, so `start_link/3` doesn't wait
+  for the connection. Failed connection attempts are retried as described by the
+  `:connection_retry_timeout` and `:connection_retries` options.
+
+  Returning `:ignore` makes `start_link/3` return `:ignore` and the process exits
+  normally. Returning `{:stop, reason}` makes `start_link/3` return `{:error, reason}`
+  and the process exits with `reason`. If the callback raises, `start_link/3` returns
+  `{:error, {exception, stacktrace}}`.
   """
   @callback init(init_arg :: term) ::
               {:ok, state :: term(), connection_options()}
@@ -235,6 +319,11 @@ defmodule Gnat.Jetstream.PullConsumer do
   @doc """
   Invoked to synchronously process a message pulled by the consumer.
   Depending on the value it returns, the acknowledgement is or is not sent.
+
+  Only real stream messages reach this callback. JetStream informational
+  status messages (e.g. `100` heartbeat, `404`/`408` pull terminator, `409`
+  leadership change) are intercepted by the consumer and never passed here.
+  See `c:handle_status/2` if you want to observe them.
 
   ## ACK actions
 
@@ -249,6 +338,11 @@ defmodule Gnat.Jetstream.PullConsumer do
   * `:noreply` - nothing is sent. You may send later asynchronously an ACK or NACK message using
     the `Jetstream.ack/1` or `Jetstream.nack/1` and similar functions from `Jetstream` module.
 
+  With `batch_size > 1` and `ack_policy: :all`, only `{:ack, state}` is supported.
+  The batch is acknowledged after every callback succeeds. Any other return value stops
+  the worker with an `ArgumentError` and leaves the batch unacknowledged. Use
+  `ack_policy: :explicit` to handle message outcomes independently.
+
   ## Example
 
       def handle_message(message, state) do
@@ -260,6 +354,77 @@ defmodule Gnat.Jetstream.PullConsumer do
   @callback handle_message(message :: Gnat.message(), state :: term()) ::
               {ack_action, new_state}
             when ack_action: :ack | :nack | :term | :noreply, new_state: term()
+
+  @doc """
+  Invoked after the consumer has been created or verified on the NATS server.
+
+  This callback is called during connection (and reconnection) after the JetStream
+  consumer has been successfully created or confirmed to exist. It receives the full
+  consumer info map returned by the server, which includes fields like `num_pending`
+  (the number of messages waiting to be delivered).
+
+  This is useful for detecting the initial state of the consumer. For example, if
+  `num_pending` is `0`, you know there are no existing messages to replay and can
+  mark the consumer as caught up immediately.
+
+  Returning `{:ok, state}` allows you to update the consumer's state based on the
+  consumer info.
+
+  This callback is optional. If not implemented, the state is passed through unchanged.
+
+  ## Example
+
+      @impl true
+      def handle_connected(consumer_info, state) do
+        if consumer_info.num_pending == 0 do
+          {:ok, mark_as_loaded(state)}
+        else
+          {:ok, state}
+        end
+      end
+
+  """
+  @callback handle_connected(
+              consumer_info :: Gnat.Jetstream.API.Consumer.info(),
+              state :: term()
+            ) :: {:ok, new_state :: term()}
+
+  @doc """
+  Invoked when the consumer receives an informational JetStream status message
+  instead of a real stream message.
+
+  JetStream delivers status messages on the same subscription as regular
+  messages — for example a `100` idle heartbeat, a `404`/`408` pull request
+  terminator, or a `409` leadership change. These are not stream records and
+  cannot be acked, so the PullConsumer never forwards them to `c:handle_message/2`.
+
+  By default they are silently dropped and the consumer continues fetching
+  the next message. Implement this callback if you want to observe them — for
+  example to log a warning on leadership changes, or to track heartbeat
+  arrival.
+
+  The callback receives the raw `Gnat.message()` (which includes `:status`
+  and optionally `:description`) and the current state. Returning
+  `{:ok, new_state}` updates the state; the consumer then proceeds the same
+  way it would have if the callback had not been defined.
+
+  This callback is optional.
+
+  ## Example
+
+      @impl true
+      def handle_status(%{status: "409", description: description}, state) do
+        Logger.warning("JetStream 409 from consumer: #\{description}")
+        {:ok, state}
+      end
+
+      def handle_status(_message, state), do: {:ok, state}
+
+  """
+  @callback handle_status(message :: Gnat.message(), state :: term()) ::
+              {:ok, new_state :: term()}
+
+  @optional_callbacks [handle_connected: 2, handle_status: 2]
 
   @typedoc """
   The pull consumer reference.
@@ -277,6 +442,10 @@ defmodule Gnat.Jetstream.PullConsumer do
           | {:connection_retry_timeout, non_neg_integer()}
           | {:connection_retries, non_neg_integer()}
           | {:domain, String.t()}
+          | {:batch_size, pos_integer()}
+          | {:request_expires, non_neg_integer()}
+          | {:idle_heartbeat, non_neg_integer()}
+          | {:heartbeat_check_interval, non_neg_integer()}
 
   @typedoc """
   Connection options used to connect the consumer to NATS server.
@@ -324,11 +493,7 @@ defmodule Gnat.Jetstream.PullConsumer do
   @spec start_link(module(), init_arg :: term(), options :: GenServer.options()) ::
           GenServer.on_start()
   def start_link(module, init_arg, options \\ []) when is_atom(module) and is_list(options) do
-    Connection.start_link(
-      Gnat.Jetstream.PullConsumer.Server,
-      %{module: module, init_arg: init_arg},
-      options
-    )
+    Gnat.Jetstream.PullConsumer.Server.start_link(%{module: module, init_arg: init_arg}, options)
   end
 
   @doc """
@@ -339,15 +504,16 @@ defmodule Gnat.Jetstream.PullConsumer do
   @spec start(module(), init_arg :: term(), options :: GenServer.options()) ::
           GenServer.on_start()
   def start(module, init_arg, options \\ []) when is_atom(module) and is_list(options) do
-    Connection.start(
-      Gnat.Jetstream.PullConsumer.Server,
-      %{module: module, init_arg: init_arg},
-      options
-    )
+    Gnat.Jetstream.PullConsumer.Server.start(%{module: module, init_arg: init_arg}, options)
   end
 
   @doc """
   Closes the pull consumer and stops underlying process.
+
+  Once the process handles the close request, it stops without waiting for Gnat.
+  Gnat removes the subscriptions when it handles the subscriber's exit notification.
+  This also cleans up subscriptions created by pending requests after the process exits.
+  Buffered messages aren't processed during close.
 
   ## Example
 
@@ -363,6 +529,6 @@ defmodule Gnat.Jetstream.PullConsumer do
   """
   @spec close(consumer :: consumer()) :: :ok
   def close(consumer) do
-    Connection.call(consumer, :close)
+    :gen_statem.call(consumer, :close, 5_000)
   end
 end

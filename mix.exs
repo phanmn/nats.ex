@@ -2,13 +2,13 @@ defmodule Gnat.Mixfile do
   use Mix.Project
 
   @source_url "https://github.com/nats-io/nats.ex"
-  @version "1.11.1"
+  @version "1.20.0"
 
   def project do
     [
       app: :gnat,
       version: @version,
-      elixir: "~> 1.14",
+      elixir: "~> 1.16",
       elixirc_paths: elixirc_paths(Mix.env()),
       build_embedded: Mix.env() == :prod,
       start_permanent: Mix.env() == :prod,
@@ -31,11 +31,9 @@ defmodule Gnat.Mixfile do
   defp deps do
     [
       {:benchee, "~> 1.0", only: :dev},
-      {:cowlib, "~> 2.0"},
       {:dialyxir, "~> 1.0", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.36", only: :dev},
       {:jason, "~> 1.1"},
-      {:connection, "~> 1.1"},
       {:nimble_parsec, "~> 0.5 or ~> 1.0"},
       {:nkeys, "~> 0.2"},
       {:propcheck, "~> 1.0", only: :test},
@@ -85,7 +83,8 @@ defmodule Gnat.Mixfile do
         "Garrett Thornburg",
         "Masahiro Tokioka",
         "Kevin Hoffman"
-      ]
+      ],
+      exclude_patterns: ["priv/plts"]
     ]
   end
 end

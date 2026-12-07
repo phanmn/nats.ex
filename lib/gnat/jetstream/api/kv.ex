@@ -3,8 +3,18 @@ defmodule Gnat.Jetstream.API.KV do
   API for interacting with the Key/Value store functionality in Nats Jetstream.
 
   Learn about the Key/Value store: https://docs.nats.io/nats-concepts/jetstream/key-value-store
+
+  ## Consuming KV changes from a custom PullConsumer
+
+  `watch/3` covers the common "push consumer" use case for reacting to bucket
+  changes. If you need a pull-based consumer instead (e.g. to hydrate a local
+  cache and detect when it is caught up with the stream), see
+  `Gnat.Jetstream.API.KV.Entry` for a shared helper that parses a raw NATS
+  message into a KV operation/key/value triple with optional revision
+  metadata.
   """
   alias Gnat.Jetstream.API.{Stream}
+  alias Gnat.Jetstream.API.KV.Entry
 
   @stream_prefix "KV_"
   @subject_prefix "$KV."
@@ -13,6 +23,7 @@ defmodule Gnat.Jetstream.API.KV do
   @type bucket_options ::
           {:history, non_neg_integer()}
           | {:ttl, non_neg_integer()}
+          | {:limit_marker_ttl, non_neg_integer()}
           | {:max_bucket_size, non_neg_integer()}
           | {:max_value_size, non_neg_integer()}
           | {:description, binary()}
@@ -25,6 +36,7 @@ defmodule Gnat.Jetstream.API.KV do
 
   * `:history` - How many historic values to keep per key (defaults to 1, max of 64)
   * `:ttl` - How long to keep values for (in nanoseconds)
+  * `:limit_marker_ttl` - How long the bucket keeps markers when keys are removed by the TTL setting.
   * `:max_bucket_size` - The max number of bytes the bucket can hold
   * `:max_value_size` - The max number of bytes a value may be
   * `:description` - A description for the bucket
@@ -59,7 +71,8 @@ defmodule Gnat.Jetstream.API.KV do
       num_replicas: Keyword.get(params, :replicas, 1),
       storage: Keyword.get(params, :storage, :file),
       placement: Keyword.get(params, :placement),
-      duplicate_window: adjust_duplicate_window(Keyword.get(params, :ttl, 0))
+      duplicate_window: adjust_duplicate_window(Keyword.get(params, :ttl, 0)),
+      subject_delete_marker_ttl: Keyword.get(params, :limit_marker_ttl, 0)
     }
 
     Stream.create(conn, stream)
@@ -83,15 +96,23 @@ defmodule Gnat.Jetstream.API.KV do
   end
 
   @doc """
-  Create a Key in a Key/Value Bucket
+  Create a key in a Key/Value bucket if it doesn't already exist.
+
+  Deleted and purged keys can be recreated. Creation is conditional on the
+  key's revision, so concurrent creators can't overwrite each other. Returns
+  `:ok` after a valid publish acknowledgement, `{:error, :key_exists}` when a
+  live value already exists for the key, or `{:error, reason}` for any other
+  failure.
 
   ## Options
 
-  * `:timeout` - receive timeout for the request
+  * `:timeout` - receive timeout for each request, including tombstone lookup and recreation
+  * `:domain` - JetStream domain used for the tombstone lookup (default: nil)
 
   ## Examples
 
       iex> :ok = Jetstream.API.KV.create_key(:gnat, "my_bucket", "my_key", "my_value")
+      iex> {:error, :key_exists} = Jetstream.API.KV.create_key(:gnat, "my_bucket", "my_key", "other")
   """
   @spec create_key(
           conn :: Gnat.t(),
@@ -100,20 +121,122 @@ defmodule Gnat.Jetstream.API.KV do
           value :: binary(),
           opts :: keyword()
         ) ::
-          :ok | {:error, any()}
+          :ok | {:error, :key_exists | any()}
   def create_key(conn, bucket_name, key, value, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 5_000)
+    domain = Keyword.get(opts, :domain)
 
-    reply = Gnat.request(conn, key_name(bucket_name, key), value, receive_timeout: timeout)
+    case create_at_revision(conn, bucket_name, key, value, 0, timeout) do
+      {:error, :key_exists} = conflict ->
+        case deleted_revision(conn, bucket_name, key, domain, timeout) do
+          {:ok, revision} when is_integer(revision) ->
+            create_at_revision(conn, bucket_name, key, value, revision, timeout)
 
-    case reply do
-      {:ok, _} -> :ok
-      error -> error
+          {:ok, nil} ->
+            conflict
+
+          error ->
+            error
+        end
+
+      result ->
+        result
+    end
+  end
+
+  # A failed `Nats-Expected-Last-Subject-Sequence` check is reported as 10071
+  # (`JSStreamWrongLastSequenceErrF`) by single-replica streams and as 10164
+  # (`JSStreamWrongLastSequenceConstantErr`) by replicated streams.
+  @wrong_last_sequence_codes [10071, 10164]
+
+  defp create_at_revision(conn, bucket_name, key, value, revision, timeout) do
+    with {:ok, %{body: body}} <-
+           Gnat.request(conn, key_name(bucket_name, key), value,
+             headers: [{"Nats-Expected-Last-Subject-Sequence", Integer.to_string(revision)}],
+             receive_timeout: timeout
+           ) do
+      case Jason.decode(body) do
+        {:ok, %{"error" => %{"err_code" => code}}} when code in @wrong_last_sequence_codes ->
+          {:error, :key_exists}
+
+        decoded ->
+          validate_publish_ack(decoded, bucket_name)
+      end
+    end
+  end
+
+  # Validates a JetStream publish acknowledgement decoded from a write reply.
+  # Returns `{:error, map}` with the server's error map for rejected writes,
+  # `:ok` for an ack naming the bucket's stream with a positive sequence, and
+  # `{:error, :invalid_publish_ack}` for malformed or unrelated acks.
+  defp validate_publish_ack(decoded, bucket_name) do
+    stream = stream_name(bucket_name)
+
+    case decoded do
+      {:ok, %{"error" => error}} ->
+        {:error, error}
+
+      {:ok, %{"stream" => ^stream, "seq" => seq}} when is_integer(seq) and seq > 0 ->
+        :ok
+
+      _ ->
+        {:error, :invalid_publish_ack}
+    end
+  end
+
+  # Publishes a KV write and validates the resulting publish acknowledgement,
+  # so server-side rejections surface as errors instead of a bare `:ok`.
+  defp write_and_validate(conn, bucket_name, key, value, headers, timeout) do
+    opts = [receive_timeout: timeout]
+    opts = if headers == [], do: opts, else: [{:headers, headers} | opts]
+
+    with {:ok, %{body: body}} <- Gnat.request(conn, key_name(bucket_name, key), value, opts) do
+      validate_publish_ack(Jason.decode(body), bucket_name)
+    end
+  end
+
+  defp deleted_revision(conn, bucket_name, key, domain, timeout) do
+    subject = key_name(bucket_name, key)
+
+    with {:ok, %{body: body}} <-
+           Gnat.request(
+             conn,
+             "#{js_api(domain)}.STREAM.MSG.GET.#{stream_name(bucket_name)}",
+             Jason.encode!(%{last_by_subj: subject}),
+             receive_timeout: timeout
+           ) do
+      case Jason.decode(body) do
+        {:ok, %{"error" => error}} ->
+          {:error, error}
+
+        {:ok, %{"message" => %{"seq" => revision, "hdrs" => hdrs}}}
+        when is_integer(revision) and revision > 0 and is_binary(hdrs) ->
+          with {:ok, decoded_headers} <- Base.decode64(hdrs),
+               {:ok, nil, nil, headers} <- Gnat.Parsec.parse_headers(decoded_headers) do
+            case Entry.operation(headers) do
+              :put -> {:ok, nil}
+              _deleted -> {:ok, revision}
+            end
+          else
+            _ -> {:error, :invalid_lookup_response}
+          end
+
+        {:ok, %{"message" => %{"seq" => revision} = message}}
+        when is_integer(revision) and revision > 0 and not is_map_key(message, "hdrs") ->
+          {:ok, nil}
+
+        _ ->
+          {:error, :invalid_lookup_response}
+      end
     end
   end
 
   @doc """
   Delete a Key from a K/V Bucket
+
+  Returns `:ok` after a valid publish acknowledgement, `{:error, reason}` with
+  the server's error map when the write is rejected, and
+  `{:error, :invalid_publish_ack}` for a malformed or unrelated ack.
 
   ## Examples
 
@@ -129,20 +252,15 @@ defmodule Gnat.Jetstream.API.KV do
   def delete_key(conn, bucket_name, key, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 5_000)
 
-    reply =
-      Gnat.request(conn, key_name(bucket_name, key), "",
-        headers: [{"KV-Operation", "DEL"}],
-        receive_timeout: timeout
-      )
-
-    case reply do
-      {:ok, _} -> :ok
-      error -> error
-    end
+    write_and_validate(conn, bucket_name, key, "", [{"KV-Operation", "DEL"}], timeout)
   end
 
   @doc """
   Purge a Key from a K/V bucket. This will remove any revision history the key had
+
+  Returns `:ok` after a valid publish acknowledgement, `{:error, reason}` with
+  the server's error map when the write is rejected, and
+  `{:error, :invalid_publish_ack}` for a malformed or unrelated ack.
 
   ## Examples
 
@@ -158,20 +276,23 @@ defmodule Gnat.Jetstream.API.KV do
   def purge_key(conn, bucket_name, key, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 5_000)
 
-    reply =
-      Gnat.request(conn, key_name(bucket_name, key), "",
-        headers: [{"KV-Operation", "PURGE"}, {"Nats-Rollup", "sub"}],
-        receive_timeout: timeout
-      )
-
-    case reply do
-      {:ok, _} -> :ok
-      error -> error
-    end
+    write_and_validate(
+      conn,
+      bucket_name,
+      key,
+      "",
+      [{"KV-Operation", "PURGE"}, {"Nats-Rollup", "sub"}],
+      timeout
+    )
   end
 
   @doc """
   Put a value into a Key in a K/V Bucket
+
+  Returns `:ok` after a valid publish acknowledgement, `{:error, reason}` with
+  the server's error map when the write is rejected (for example a value larger
+  than the bucket's `max_value_size`), and `{:error, :invalid_publish_ack}` for
+  a malformed or unrelated ack.
 
   ## Examples
 
@@ -188,12 +309,7 @@ defmodule Gnat.Jetstream.API.KV do
   def put_value(conn, bucket_name, key, value, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 5_000)
 
-    reply = Gnat.request(conn, key_name(bucket_name, key), value, receive_timeout: timeout)
-
-    case reply do
-      {:ok, _} -> :ok
-      error -> error
-    end
+    write_and_validate(conn, bucket_name, key, value, [], timeout)
   end
 
   @doc """
@@ -217,29 +333,69 @@ defmodule Gnat.Jetstream.API.KV do
   @doc """
   Get all the non-deleted key-value pairs for a Bucket
 
+  ## Options
+
+  * `:batch` - Number of messages to fetch per request (default: 250)
+  * `:domain` - JetStream domain (default: nil)
+
   ## Examples
 
       iex> {:ok, %{"key1" => "value1"}} = Jetstream.API.KV.contents(:gnat, "my_bucket")
+      iex> {:ok, contents} = Jetstream.API.KV.contents(:gnat, "my_bucket", batch: 500)
   """
-  @spec contents(conn :: Gnat.t(), bucket_name :: binary(), domain :: nil | binary()) ::
+  @spec contents(conn :: Gnat.t(), bucket_name :: binary(), opts :: keyword()) ::
           {:ok, map()} | {:error, binary()}
-  def contents(conn, bucket_name, domain \\ nil) do
+  def contents(conn, bucket_name, opts \\ []) do
     alias Gnat.Jetstream.Pager
     stream = stream_name(bucket_name)
+    domain = Keyword.get(opts, :domain)
+    batch_size = Keyword.get(opts, :batch, 250)
 
-    Pager.reduce(conn, stream, [domain: domain], %{}, fn msg, acc ->
-      case msg do
-        %{topic: key, body: body, headers: headers} ->
-          if {"kv-operation", "DEL"} in headers do
-            acc
-          else
-            Map.put(acc, subject_to_key(key, bucket_name), body)
-          end
+    pager_opts = [domain: domain, batch: batch_size]
 
-        %{topic: key, body: body} ->
-          Map.put(acc, subject_to_key(key, bucket_name), body)
+    Pager.reduce(conn, stream, pager_opts, %{}, fn %{topic: key, body: body} = msg, acc ->
+      case Entry.operation(Map.get(msg, :headers)) do
+        :put -> Map.put(acc, subject_to_key(key, bucket_name), body)
+        _deleted -> acc
       end
     end)
+  end
+
+  @doc """
+  Get all the non-deleted keys for a Bucket
+
+  ## Options
+
+  * `:batch` - Number of messages to fetch per request (default: 250)
+  * `:domain` - JetStream domain (default: nil)
+
+  ## Examples
+
+      iex> {:ok, ["key1", "key2"]} = Jetstream.API.KV.keys(:gnat, "my_bucket")
+      iex> {:ok, keys} = Jetstream.API.KV.keys(:gnat, "my_bucket", batch: 500)
+  """
+  @spec keys(conn :: Gnat.t(), bucket_name :: binary(), opts :: keyword()) ::
+          {:ok, list(binary())} | {:error, binary()}
+  def keys(conn, bucket_name, opts \\ []) do
+    alias Gnat.Jetstream.Pager
+    stream = stream_name(bucket_name)
+    domain = Keyword.get(opts, :domain)
+    batch_size = Keyword.get(opts, :batch, 250)
+
+    pager_opts = [domain: domain, headers_only: true, batch: batch_size]
+
+    result =
+      Pager.reduce(conn, stream, pager_opts, MapSet.new(), fn %{topic: key} = msg, acc ->
+        case Entry.operation(Map.get(msg, :headers)) do
+          :put -> MapSet.put(acc, subject_to_key(key, bucket_name))
+          _deleted -> MapSet.delete(acc, subject_to_key(key, bucket_name))
+        end
+      end)
+
+    case result do
+      {:ok, key_set} -> {:ok, Enum.sort(MapSet.to_list(key_set))}
+      error -> error
+    end
   end
 
   @doc """
@@ -258,17 +414,21 @@ defmodule Gnat.Jetstream.API.KV do
   Starts a monitor for key changes in a given bucket. Supply a handler that will receive
   key change notifications.
 
+  ## Opts
+  * `:inbox_prefix` - (default `"_INBOX."`) the prefix for the subject changes are delivered to, should end with a dot
+
   ## Examples
 
       iex> {:ok, _pid} = Jetstream.API.KV.watch(:gnat, "my_bucket", fn action, key, value ->
       ...>  IO.puts("#{action} taken on #{key}")
       ...> end)
   """
-  def watch(conn, bucket_name, handler) do
+  def watch(conn, bucket_name, handler, opts \\ []) do
     Gnat.Jetstream.API.KV.Watcher.start_link(
       conn: conn,
       bucket_name: bucket_name,
-      handler: handler
+      handler: handler,
+      inbox_prefix: Keyword.get(opts, :inbox_prefix)
     )
   end
 
@@ -323,6 +483,10 @@ defmodule Gnat.Jetstream.API.KV do
   def stream_name(bucket_name) do
     "#{@stream_prefix}#{bucket_name}"
   end
+
+  defp js_api(nil), do: "$JS.API"
+  defp js_api(""), do: "$JS.API"
+  defp js_api(domain), do: "$JS.#{domain}.API"
 
   defp stream_subjects(bucket_name) do
     ["#{@subject_prefix}#{bucket_name}.>"]

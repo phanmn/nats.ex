@@ -22,16 +22,22 @@ defmodule Gnat.Handshake do
     |> negotiate_auth(server_settings, user_settings, auth_required)
     |> negotiate_headers(server_settings, user_settings)
     |> negotiate_no_responders(server_settings, user_settings)
+    |> negotiate_name(user_settings)
   end
 
   defp perform_handshake(tcp, user_settings) do
     receive do
       {:tcp, ^tcp, operation} ->
         {_, [{:info, server_settings}]} = Parsec.parse(Parsec.new(), operation)
-        {:ok, socket} = upgrade_connection(tcp, user_settings)
-        settings = negotiate_settings(server_settings, user_settings)
-        :ok = send_connect(user_settings, settings, socket)
-        {:ok, socket, server_settings}
+
+        # Expected failures are returned rather than raised, because exceptions raised during
+        # initialization are redacted and would hide the reason from operators.
+        with :ok <- check_headers(server_settings, user_settings),
+             {:ok, socket} <- upgrade_connection(tcp, user_settings),
+             settings = negotiate_settings(server_settings, user_settings),
+             :ok <- send_connect(user_settings, settings, socket) do
+          {:ok, socket, server_settings}
+        end
     after
       1000 ->
         {:error, "timed out waiting for info"}
@@ -52,11 +58,11 @@ defmodule Gnat.Handshake do
          %{username: username, password: password} = _user,
          true = _auth_required
        ) do
-    Map.merge(settings, %{user: username, pass: password})
+    Map.merge(settings, %{user: username, pass: resolve_secret(password)})
   end
 
   defp negotiate_auth(settings, _server, %{token: token} = _user, true = _auth_required) do
-    Map.merge(settings, %{auth_token: token})
+    Map.merge(settings, %{auth_token: resolve_secret(token)})
   end
 
   defp negotiate_auth(
@@ -65,7 +71,7 @@ defmodule Gnat.Handshake do
          %{nkey_seed: seed, jwt: jwt} = _user,
          true = _auth_required
        ) do
-    {:ok, nkey} = NKEYS.from_seed(seed)
+    {:ok, nkey} = seed |> resolve_secret() |> NKEYS.from_seed()
     signature = NKEYS.sign(nkey, nonce) |> Base.url_encode64() |> String.replace("=", "")
 
     Map.merge(settings, %{sig: signature, protocol: 1, jwt: jwt})
@@ -77,7 +83,7 @@ defmodule Gnat.Handshake do
          %{nkey_seed: seed} = _user,
          true = _auth_required
        ) do
-    {:ok, nkey} = NKEYS.from_seed(seed)
+    {:ok, nkey} = seed |> resolve_secret() |> NKEYS.from_seed()
     signature = NKEYS.sign(nkey, nonce) |> Base.url_encode64() |> String.replace("=", "")
     public = NKEYS.public_nkey(nkey)
 
@@ -88,16 +94,15 @@ defmodule Gnat.Handshake do
     settings
   end
 
+  defp resolve_secret(secret) when is_function(secret, 0), do: secret.()
+  defp resolve_secret(secret), do: secret
+
   defp negotiate_headers(settings, %{headers: true} = _server, user_settings) do
     if Map.get(user_settings, :headers, true) do
       Map.put(settings, :headers, true)
     else
       Map.put(settings, :headers, false)
     end
-  end
-
-  defp negotiate_headers(_settings, _server, %{headers: true} = _user) do
-    raise "NATS Server does not support headers, but your connection settings specify header support"
   end
 
   defp negotiate_headers(settings, _server, _user) do
@@ -114,10 +119,41 @@ defmodule Gnat.Handshake do
     settings
   end
 
+  defp negotiate_name(settings, %{name: name}) when is_binary(name) do
+    Map.put(settings, :name, name)
+  end
+
+  defp negotiate_name(settings, _user_settings) do
+    settings
+  end
+
+  defp check_headers(%{headers: true} = _server, _user), do: :ok
+
+  defp check_headers(_server, %{headers: true} = _user) do
+    {:error,
+     "NATS Server does not support headers, but your connection settings specify header support"}
+  end
+
+  defp check_headers(_server, _user), do: :ok
+
   defp upgrade_connection(tcp, %{tls: true, ssl_opts: opts}) do
     :ok = :inet.setopts(tcp, active: true)
-    :ssl.connect(tcp, opts, 1_000)
+
+    case :ssl.connect(tcp, opts, 1_000) do
+      {:ok, socket} -> {:ok, socket}
+      {:error, reason} -> {:error, tls_error(reason)}
+    end
   end
 
   defp upgrade_connection(tcp, _settings), do: {:ok, tcp}
+
+  # :ssl echoes the offending value in option errors, which can be a private key, password
+  # or callback state, so only the option name is kept. Alerts such as an expired or untrusted
+  # certificate are returned as-is.
+  defp tls_error({:options, detail}) when is_tuple(detail) and is_atom(elem(detail, 0)) do
+    {:options, {elem(detail, 0), :redacted}}
+  end
+
+  defp tls_error({:options, _detail}), do: {:options, :redacted}
+  defp tls_error(reason), do: reason
 end

@@ -21,6 +21,10 @@ defmodule Gnat.ConnectionSupervisor do
 
   The connection settings can specify all of the same values that you pass to `Gnat.start_link/1`. Each time a connection is attempted we will use one of the provided connection settings to open the connection. This is a simplistic way of load balancing your connections across a cluster of nats nodes and allowing failover to other nodes in the cluster if one goes down.
 
+  Credentials are redacted from connection configuration logs and formatted OTP
+  status and crash reports. The raw debugging limitations described in
+  `Gnat.start_link/2` also apply to this process.
+
   To use this in your supervision tree add an entry like this:
 
   ```
@@ -41,6 +45,9 @@ defmodule Gnat.ConnectionSupervisor do
     GenServer.start_link(__MODULE__, settings, options)
   end
 
+  @impl {:format_status, 1} in GenServer.behaviour_info(:callbacks)
+  def format_status(status), do: Gnat.Redaction.redact(status)
+
   @impl GenServer
   def init(options) do
     state = %{
@@ -49,10 +56,11 @@ defmodule Gnat.ConnectionSupervisor do
       name: Map.fetch!(options, :name),
       gnat: nil,
       on_connect: Map.get(options, :on_connect),
-      on_disconnect: Map.get(options, :on_disconnect),
+      on_disconnect: Map.get(options, :on_disconnect)
     }
 
     Process.flag(:trap_exit, true)
+
     Map.get(options, :delay)
     |> case do
       nil -> send(self(), :attempt_connection)
@@ -60,12 +68,15 @@ defmodule Gnat.ConnectionSupervisor do
     end
 
     {:ok, state}
+  rescue
+    exception ->
+      Gnat.Redaction.reraise_connection_error(exception, __STACKTRACE__)
   end
 
   @impl GenServer
   def handle_info(:attempt_connection, state) do
     connection_config = random_connection_config(state)
-    Logger.debug("connecting to #{inspect(connection_config)}")
+    Logger.debug("connecting to #{inspect(Gnat.Redaction.redact(connection_config))}")
 
     case Gnat.start_link(connection_config, name: state.name) do
       {:ok, gnat} ->
@@ -73,7 +84,7 @@ defmodule Gnat.ConnectionSupervisor do
         {:noreply, %{state | gnat: gnat}}
 
       {:error, err} ->
-        Logger.error("failed to connect #{inspect(err)}")
+        Logger.error("failed to connect #{inspect(Gnat.Redaction.redact(err))}")
         Process.send_after(self(), :attempt_connection, state.backoff_period)
         on_disconnect(state)
         {:noreply, %{state | gnat: nil}}
@@ -89,13 +100,16 @@ defmodule Gnat.ConnectionSupervisor do
 
   def handle_info({:EXIT, _pid, reason}, state) do
     on_disconnect(state)
-    Logger.error("connection failed #{inspect(reason)}")
+    Logger.error("connection failed #{inspect(Gnat.Redaction.redact(reason))}")
     send(self(), :attempt_connection)
     {:noreply, state}
   end
 
   def handle_info(msg, state) do
-    Logger.error("#{__MODULE__} received unexpected message #{inspect(msg)}")
+    Logger.error(
+      "#{__MODULE__} received unexpected message #{inspect(Gnat.Redaction.redact(msg))}"
+    )
+
     {:noreply, state}
   end
 
