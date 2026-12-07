@@ -140,7 +140,6 @@ defmodule Gnat.Jetstream.API.Stream do
           discard: nil | :old | :new,
           discard_new_per_subject: nil | boolean(),
           domain: nil | binary(),
-          allow_msg_ttl: boolean(),
           duplicate_window: nil | nanoseconds(),
           max_age: nil | nanoseconds(),
           max_bytes: nil | integer(),
